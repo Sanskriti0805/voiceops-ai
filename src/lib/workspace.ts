@@ -4,17 +4,7 @@
 // interface is small enough to back with Firestore later.
 
 export type LogStatus =
-  | "ok"
-  | "pending_confirmation"
-  | "needs_approval"
-  | "approved"
-  | "rejected"
-  | "error"
-  | "duplicate"
-  | "cancelled"
-  | "undone"
-  | "clarify"
-  | "info";
+  "running" | "ok" | "pending_confirmation" | "needs_approval" | "approved" | "rejected" | "error" | "duplicate" | "cancelled" | "undone" | "clarify" | "info";
 
 export interface LogEntry {
   id: string;
@@ -25,6 +15,7 @@ export interface LogEntry {
   summary: string;
   ms?: number;
   actor: "agent" | "human" | "system";
+  data?: unknown; // what a read tool returned, for the evidence panel
 }
 
 export type DraftType = "create_task" | "create_monitor" | "business_action";
@@ -36,6 +27,7 @@ export interface Draft {
   payload: Record<string, unknown>;
   summary: string;
   state: DraftState;
+  needsApproval: boolean; // decided once, when drafted, so the user is told the truth
   approvalReason?: string;
   createdAt: number;
 }
@@ -67,10 +59,12 @@ export interface Settings {
   metaTitles: Record<string, string>;
 }
 
+// Plain data, so undo still works after a page reload.
 interface UndoRecord {
   draftId: string;
   summary: string;
-  revert: () => void;
+  type: DraftType;
+  settingsBefore?: Settings;
 }
 
 export interface WorkspaceState {
@@ -80,9 +74,10 @@ export interface WorkspaceState {
   drafts: Draft[];
   log: LogEntry[];
   latencies: number[];
+  undo: UndoRecord[];
 }
 
-const KEY = "voiceops-workspace-v1";
+const KEY = "voiceops-workspace-v2";
 
 export const TEAM = ["Founder", "Ops Manager", "Dev team", "Marketing"];
 export const APPROVER = "Ops Manager";
@@ -101,6 +96,7 @@ function initialState(): WorkspaceState {
     drafts: [],
     log: [],
     latencies: [],
+    undo: [],
   };
 }
 
@@ -110,7 +106,6 @@ export const uid = (p: string) => (p === "log" ? `log-${Date.now()}-${++counter}
 
 class Workspace {
   state: WorkspaceState = initialState();
-  private undoStack: UndoRecord[] = [];
   private listeners = new Set<() => void>();
 
   load() {
@@ -118,6 +113,8 @@ class Workspace {
     try {
       const raw = localStorage.getItem(KEY);
       if (raw) this.state = { ...initialState(), ...JSON.parse(raw) };
+      // A reload ends any in-flight tool call.
+      this.state.log = this.state.log.map((l) => (l.status === "running" ? { ...l, status: "cancelled" as const } : l));
       const nums = this.state.drafts.map((d) => Number(d.id.split("-")[1]) - 100).filter(Number.isFinite);
       counter = Math.max(counter, ...nums, 0);
     } catch {
@@ -141,12 +138,18 @@ class Workspace {
 
   reset() {
     this.state = initialState();
-    this.undoStack = [];
     this.emit();
   }
 
-  log(e: Omit<LogEntry, "id" | "ts">) {
-    this.state.log = [{ ...e, id: uid("log"), ts: Date.now() }, ...this.state.log].slice(0, 200);
+  log(e: Omit<LogEntry, "id" | "ts">): string {
+    const id = uid("log");
+    this.state.log = [{ ...e, id, ts: Date.now() }, ...this.state.log].slice(0, 200);
+    this.emit();
+    return id;
+  }
+
+  updateLog(id: string, patch: Partial<LogEntry>) {
+    this.state.log = this.state.log.map((l) => (l.id === id ? { ...l, ...patch } : l));
     this.emit();
   }
 
@@ -156,7 +159,8 @@ class Workspace {
   }
 
   addDraft(d: Omit<Draft, "id" | "createdAt" | "state">): Draft {
-    const draft: Draft = { ...d, id: uid(d.type === "business_action" ? "ACT" : d.type === "create_task" ? "TSK" : "MON"), createdAt: Date.now(), state: "awaiting_confirmation" };
+    const prefix = d.type === "business_action" ? "ACT" : d.type === "create_task" ? "TSK" : "MON";
+    const draft: Draft = { ...d, id: uid(prefix), createdAt: Date.now(), state: "awaiting_confirmation" };
     this.state.drafts = [draft, ...this.state.drafts];
     this.emit();
     return draft;
@@ -167,15 +171,15 @@ class Workspace {
     return this.state.drafts.find((d) => d.id.toUpperCase() === norm) ?? null;
   }
 
-  setDraftState(id: string, state: DraftState, approvalReason?: string) {
-    this.state.drafts = this.state.drafts.map((d) => (d.id === id ? { ...d, state, approvalReason: approvalReason ?? d.approvalReason } : d));
+  setDraftState(id: string, state: DraftState) {
+    this.state.drafts = this.state.drafts.map((d) => (d.id === id ? { ...d, state } : d));
     this.emit();
   }
 
   // Applies a confirmed draft to the business system and records how to revert it.
   execute(draft: Draft): string {
     const p = draft.payload;
-    let revert: () => void = () => {};
+    const rec: UndoRecord = { draftId: draft.id, summary: draft.summary, type: draft.type };
     if (draft.type === "create_task") {
       const t: Task = {
         id: draft.id,
@@ -187,7 +191,6 @@ class Workspace {
         createdAt: Date.now(),
       };
       this.state.tasks = [t, ...this.state.tasks];
-      revert = () => (this.state.tasks = this.state.tasks.filter((x) => x.id !== t.id));
     } else if (draft.type === "create_monitor") {
       const m: Monitor = {
         id: draft.id,
@@ -198,10 +201,9 @@ class Workspace {
         createdAt: Date.now(),
       };
       this.state.monitors = [m, ...this.state.monitors];
-      revert = () => (this.state.monitors = this.state.monitors.filter((x) => x.id !== m.id));
     } else {
-      const before = structuredClone(this.state.settings);
-      const s = this.state.settings;
+      rec.settingsBefore = structuredClone(this.state.settings);
+      const s = structuredClone(this.state.settings);
       switch (p.action) {
         case "apply_sitewide_discount":
           s.sitewideDiscountPct = Number(p.value);
@@ -210,24 +212,30 @@ class Workspace {
           s.freeShippingThresholdInr = Number(p.value);
           break;
         case "change_ad_budget":
-          s.adBudgetsInr = { ...s.adBudgetsInr, [String(p.target)]: Number(p.value) };
+          s.adBudgetsInr[String(p.target)] = Number(p.value);
           break;
         case "update_meta_title":
-          s.metaTitles = { ...s.metaTitles, [String(p.target)]: String(p.value) };
+          s.metaTitles[String(p.target)] = String(p.value);
           break;
       }
-      this.state.settings = { ...s };
-      revert = () => (this.state.settings = before);
+      this.state.settings = s;
     }
-    this.undoStack.push({ draftId: draft.id, summary: draft.summary, revert });
+    this.state.undo = [...this.state.undo, rec].slice(-30);
     this.setDraftState(draft.id, "executed");
     return draft.id;
   }
 
+  peekUndo(): UndoRecord | null {
+    return this.state.undo[this.state.undo.length - 1] ?? null;
+  }
+
   undoLast(): UndoRecord | null {
-    const rec = this.undoStack.pop();
+    const rec = this.peekUndo();
     if (!rec) return null;
-    rec.revert();
+    this.state.undo = this.state.undo.slice(0, -1);
+    if (rec.type === "create_task") this.state.tasks = this.state.tasks.filter((t) => t.id !== rec.draftId);
+    else if (rec.type === "create_monitor") this.state.monitors = this.state.monitors.filter((m) => m.id !== rec.draftId);
+    else if (rec.settingsBefore) this.state.settings = rec.settingsBefore;
     this.setDraftState(rec.draftId, "undone");
     return rec;
   }

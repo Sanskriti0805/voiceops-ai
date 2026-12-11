@@ -23,16 +23,29 @@ A founder's analytics live across Google Analytics, Search Console and PageSpeed
 
 | Requirement | Where |
 |---|---|
-| Native audio-to-audio, sub-second | Browser streams 16 kHz PCM straight to Gemini Live over WebSocket using a single-use **ephemeral token** (`/api/token`); 24 kHz audio is played back gaplessly |
+| Native audio-to-audio, sub-second | Browser streams 16 kHz PCM straight to Gemini Live (`gemini-4-live`, falling back to `gemini-3.8-live`, then `gemini-3.1-flash-live-preview`) over WebSocket using a single-use **ephemeral token** (`/api/token`); 24 kHz audio is played back gaplessly |
 | Interruptions and spoken corrections | `serverContent.interrupted` flushes playback instantly (barge-in); corrections → `cancel_action` + redraft |
 | Vernacular / code-switched speech | System prompt mirrors the user's language mix; each transcript line is tagged Hindi / Hinglish / Tamil / Tanglish / English |
-| Multi-step workflow, real backend action | Function calling across 11 tools: 4 data reads, 3 drafts, confirm / cancel / undo, unclear-input flag. Writes go to the workspace (tasks, monitors, store settings); a mocked system is allowed by the brief |
+| Multi-step workflow, real backend action | Function calling across 11 tools, all declared **BLOCKING** so the agent waits for data before speaking: 4 data reads, 3 drafts, confirm / cancel / undo, unclear-input flag. Writes go to the workspace (tasks, monitors, store settings); a mocked system is allowed by the brief |
 | Exceptions | Validation (bad owner, unknown campaign, non-numeric amount, title too long), duplicate-task detection, policy refusals, low-confidence speech |
 | Human in the loop | Policy engine routes discounts over 10%, ad-budget changes over ₹5,000/day or 50%, and free-shipping changes to an approval queue |
-| Transaction safety | Every write is draft → spoken read-back → explicit yes → `confirm_action`; undo for anything executed |
-| Workflow visibility | Action log of every tool call with arguments, status and timing; approvals tab; workspace view |
-| Visible latency | Per-turn latency (end of speech → first audio byte) on each reply, plus median in the header |
-| Noise resilience | Browser noise suppression on the mic, plus an **"inject café noise"** slider that mixes noise into the stream sent to Gemini so robustness can be shown live |
+| Transaction safety | Every write is draft → spoken read-back → explicit yes → `confirm_action`. Enforced in code, not just the prompt: a draft can only be confirmed by user speech or text that arrived after it. Undo for anything executed, and it survives a page reload |
+| Workflow visibility | **Evidence panel** charts the exact data behind the answer (funnel, channels, PageSpeed, search queries); action log shows every tool call live (running → result) with arguments and timing; approvals tab; workspace view |
+| Visible latency | Per-turn latency on each reply (last detected speech → first audio byte; the meter ignores the agent's own voice and adapts to room noise), plus median in the header |
+| Noise resilience | Browser noise suppression on the mic, server VAD tuned for noise (low start sensitivity, 700 ms silence), plus an **"inject café noise"** slider that mixes noise into the stream sent to Gemini so robustness can be shown live |
+
+## Session robustness
+
+- **Config is baked into the ephemeral token.** A constrained Live token makes the server ignore the client's setup message, so the prompt, tools, voice and VAD settings live in `src/lib/liveConfig.ts` and are sent from the server. A leaked token can't be reused as an open session.
+- **Model fallback:** if a model refuses the session before setup completes, the next one in `LIVE_MODEL` is tried.
+- **Seamless reconnect:** sliding-window context compression plus session resumption; on `goAway` or a dropped socket the app reconnects with the resume handle and keeps the mic and conversation.
+- Rate limits on `/api/token` and `/api/pagespeed` read the proxy-appended client address, not the spoofable first `X-Forwarded-For` entry.
+
+## Demo tips
+
+- Use **Chrome** with **headphones**. Without them the agent can hear itself through the speakers; tick *No headphones* to pause the mic while it talks (you lose barge-in).
+- Do the *Friday → Monday* correction **by voice** so the cancel-and-redraft shows in the log.
+- Keep the noise slider at or below what you rehearsed.
 
 ## Architecture
 
@@ -42,7 +55,7 @@ Browser (Next.js)                                   Server (Next.js route handle
 │ Mic → AudioWorklet (16k PCM)  │── POST ───────▶ │ /api/token  → authTokens.create│
 │   (+ optional injected noise) │◀─ ephemeral ─── │   (GEMINI_API_KEY stays here)  │
 │                               │                 │ /api/pagespeed → PSI v5 (live) │
-│ GoogleGenAI.live.connect ─────┼── WebSocket ──▶ Gemini Live API (gemini-3.8-live)
+│ GoogleGenAI.live.connect ─────┼── WebSocket ──▶ Gemini Live API (gemini-4-live)
 │   audio ⇄, transcripts,       │                 └──────────────────────────────┘
 │   toolCall → runTool()        │
 │   → sendToolResponse          │
@@ -53,7 +66,9 @@ Browser (Next.js)                                   Server (Next.js route handle
 
 Key files:
 
-- `src/lib/useLiveAgent.ts`: Live session, audio, barge-in, transcripts, tool loop, latency, approval feedback
+- `src/lib/useLiveAgent.ts`: Live session, model fallback, reconnect, audio, barge-in, transcripts, tool loop, latency, approval feedback
+- `src/lib/liveConfig.ts`: the one session config (prompt, BLOCKING tools, voice, VAD, compression) shared by server and client
+- `src/components/EvidenceCard.tsx`: charts for the data the agent pulled
 - `src/lib/tools.ts`: function declarations, policy engine, validation, duplicate detection
 - `src/lib/workspace.ts`: the business system the agent writes to, with undo
 - `src/lib/prompt.ts`: agent behaviour (language mirroring, read-back, exceptions)
@@ -65,7 +80,7 @@ Key files:
 cp .env.example .env.local   # add GEMINI_API_KEY
 npm install
 npm run dev                  # http://localhost:3000, allow the microphone
-npm run test:tools           # exercises every tool and policy path without a Live session
+npm run test:tools           # 28 checks over every tool and policy path, no Live session needed
 ```
 
 Deploy to Cloud Run:

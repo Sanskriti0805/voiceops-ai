@@ -17,10 +17,13 @@ import {
   Activity,
   Info,
   RotateCcw,
+  Loader2,
+  Headphones,
 } from "lucide-react";
 import { useLiveAgent, type Line } from "@/lib/useLiveAgent";
 import { workspace, APPROVER, type LogEntry, type LogStatus } from "@/lib/workspace";
 import { SITE } from "@/lib/mockData";
+import { EvidenceCard, EVIDENCE_TOOLS } from "@/components/EvidenceCard";
 
 const PROMPTS = [
   { label: "Root cause", text: "Meri website par traffic aa raha hai, lekin sales kyun nahi ho rahi?" },
@@ -36,6 +39,7 @@ const PROMPTS = [
 ];
 
 const STATUS_STYLE: Record<LogStatus, { label: string; cls: string; Icon: typeof CheckCircle2 }> = {
+  running: { label: "running", cls: "text-sky-300 bg-sky-400/10", Icon: Loader2 },
   ok: { label: "done", cls: "text-leaf bg-leaf/10", Icon: CheckCircle2 },
   pending_confirmation: { label: "read-back", cls: "text-sky-300 bg-sky-400/10", Icon: Clock },
   needs_approval: { label: "needs approval", cls: "text-saffron bg-saffron/10", Icon: ShieldCheck },
@@ -90,11 +94,15 @@ function Transcript({ lines }: { lines: Line[] }) {
     <div className="space-y-3">
       {lines.map((l) => (
         <div key={l.id} className={`flex ${l.role === "user" ? "justify-end" : "justify-start"}`}>
-          <div className={`max-w-[85%] rounded-2xl px-3.5 py-2 text-sm leading-relaxed ${l.role === "user" ? "bg-sky-500/15 text-sky-50" : "bg-panel text-slate-100 ring-1 ring-line"}`}>
+          <div
+            className={`max-w-[85%] rounded-2xl px-3.5 py-2 text-sm leading-relaxed ${l.role === "user" ? "bg-sky-500/15 text-sky-50" : "bg-panel text-slate-100 ring-1 ring-line"}`}
+          >
             <div className="mb-0.5 flex items-center gap-2 text-[10px] uppercase tracking-wider text-slate-400">
               <span>{l.role === "user" ? (l.typed ? "Founder (typed)" : "Founder") : "Vani"}</span>
               {l.lang && <span className="rounded bg-white/5 px-1.5 py-px normal-case tracking-normal">{l.lang}</span>}
-              {l.latencyMs !== undefined && <span className="rounded bg-leaf/10 px-1.5 py-px font-mono normal-case tracking-normal text-leaf">{l.latencyMs} ms</span>}
+              {l.latencyMs !== undefined && (
+                <span className="rounded bg-leaf/10 px-1.5 py-px font-mono normal-case tracking-normal text-leaf">{l.latencyMs} ms</span>
+              )}
               {l.interrupted && <span className="rounded bg-amber-400/10 px-1.5 py-px normal-case tracking-normal text-amber-300">interrupted</span>}
             </div>
             {l.text}
@@ -114,7 +122,7 @@ function LogRow({ e }: { e: LogEntry }) {
       <button className="flex w-full items-start gap-3 text-left" onClick={() => setOpen((o) => !o)}>
         <span className="mt-0.5 w-14 shrink-0 font-mono text-[11px] text-slate-500">{new Date(e.ts).toLocaleTimeString("en-IN", { hour12: false })}</span>
         <span className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${s.cls}`}>
-          <s.Icon size={12} />
+          <s.Icon size={12} className={e.status === "running" ? "animate-spin" : ""} />
           {s.label}
         </span>
         <span className="flex-1 text-sm text-slate-200">
@@ -126,7 +134,9 @@ function LogRow({ e }: { e: LogEntry }) {
         </span>
       </button>
       {open && e.args && Object.keys(e.args).length > 0 && (
-        <pre className="ml-[4.25rem] mt-2 overflow-x-auto rounded-lg bg-black/30 p-2 font-mono text-[11px] text-slate-400">{JSON.stringify(e.args, null, 2)}</pre>
+        <pre className="ml-[4.25rem] mt-2 overflow-x-auto rounded-lg bg-black/30 p-2 font-mono text-[11px] text-slate-400">
+          {JSON.stringify(e.args, null, 2)}
+        </pre>
       )}
     </li>
   );
@@ -142,9 +152,23 @@ export default function Home() {
   const [passcode, setPasscode] = useState("");
   const live = agent.status === "live";
 
-  useEffect(() => workspace.load(), []);
+  useEffect(() => {
+    workspace.load();
+    // Dev-only handle for exercising the tool layer from the console without a Live session.
+    if (process.env.NODE_ENV === "development") void import("@/lib/tools").then((t) => Object.assign(window, { __voiceops: { workspace, runTool: t.runTool } }));
+  }, []);
 
   const pending = ws.drafts.filter((d) => d.state === "awaiting_approval");
+  // Latest result per data source, newest first; selecting a tab pins it until new data arrives.
+  const evidence = useMemo(() => {
+    const seen = new Set<string>();
+    return ws.log.filter((l) => l.tool && EVIDENCE_TOOLS.includes(l.tool) && l.data && !seen.has(l.tool) && seen.add(l.tool));
+  }, [ws.log]);
+  // A pick only holds until newer evidence arrives; then the newest card shows again.
+  const [pick, setPick] = useState<{ newest?: string; idx: number }>({ idx: 0 });
+  const newestEvidence = evidence[0]?.id;
+  const shownEvidence = pick.newest === newestEvidence ? Math.min(pick.idx, Math.max(evidence.length - 1, 0)) : 0;
+  const setEvidenceIdx = (idx: number) => setPick({ newest: newestEvidence, idx });
   const stats = useMemo(() => {
     const agentLogs = ws.log.filter((l) => l.actor === "agent");
     const reads = agentLogs.filter((l) => READ_TOOLS.includes(l.tool ?? "") && l.status === "ok").length;
@@ -178,8 +202,12 @@ export default function Home() {
             {SITE.name} · {SITE.domain} <span className="text-saffron">· sample data</span>
           </span>
           {["GA4", "Search Console", "PageSpeed"].map((s) => (
-            <span key={s} className="inline-flex items-center gap-1 rounded-full bg-leaf/10 px-2.5 py-1 text-leaf">
-              <span className="h-1.5 w-1.5 rounded-full bg-leaf" />
+            <span
+              key={s}
+              className="inline-flex items-center gap-1 rounded-full bg-white/5 px-2.5 py-1 text-slate-300 ring-1 ring-line"
+              title="Sample data in this prototype; OAuth connection is the next step"
+            >
+              <span className="h-1.5 w-1.5 rounded-full bg-saffron" />
               {s}
             </span>
           ))}
@@ -207,11 +235,17 @@ export default function Home() {
                 </button>
               ) : (
                 <>
-                  <button onClick={agent.toggleMute} className="inline-flex items-center gap-2 rounded-full bg-white/5 px-4 py-2.5 text-sm ring-1 ring-line hover:bg-white/10">
+                  <button
+                    onClick={agent.toggleMute}
+                    className="inline-flex items-center gap-2 rounded-full bg-white/5 px-4 py-2.5 text-sm ring-1 ring-line hover:bg-white/10"
+                  >
                     {agent.muted ? <MicOff size={16} /> : <Mic size={16} />}
                     {agent.muted ? "Unmute" : "Mute"}
                   </button>
-                  <button onClick={agent.disconnect} className="inline-flex items-center gap-2 rounded-full bg-rose-500/90 px-4 py-2.5 text-sm font-semibold text-white hover:bg-rose-500">
+                  <button
+                    onClick={agent.disconnect}
+                    className="inline-flex items-center gap-2 rounded-full bg-rose-500/90 px-4 py-2.5 text-sm font-semibold text-white hover:bg-rose-500"
+                  >
                     <PhoneOff size={16} />
                     End
                   </button>
@@ -221,9 +255,25 @@ export default function Home() {
             <div className="flex w-full max-w-sm items-center gap-3 text-xs text-slate-400">
               <Volume2 size={14} />
               <span className="shrink-0">Inject café noise</span>
-              <input type="range" min={0} max={0.6} step={0.05} value={agent.noise} onChange={(e) => agent.setNoise(Number(e.target.value))} className="flex-1 accent-saffron" />
-              <span className="w-8 text-right font-mono">{Math.round(agent.noise * 100)}%</span>
+              <input
+                type="range"
+                min={0}
+                max={0.3}
+                step={0.03}
+                value={agent.noise}
+                onChange={(e) => agent.setNoise(Number(e.target.value))}
+                className="flex-1 accent-saffron"
+              />
+              <span className="w-8 text-right font-mono">{Math.round((agent.noise / 0.3) * 100)}%</span>
             </div>
+            <label
+              className="flex w-full max-w-sm cursor-pointer items-center gap-2 text-xs text-slate-400"
+              title="Without headphones the agent can hear itself through the speakers and cut itself off. Speaker mode stops sending the mic while the agent talks (you lose barge-in)."
+            >
+              <input type="checkbox" checked={agent.speakerMode} onChange={(e) => agent.setSpeakerMode(e.target.checked)} className="accent-saffron" />
+              <Headphones size={14} />
+              No headphones (speaker mode: mic pauses while Vani talks)
+            </label>
             {agent.status !== "live" && (
               <input
                 value={passcode}
@@ -279,6 +329,25 @@ export default function Home() {
 
         {/* Ops panel */}
         <section className="flex flex-col rounded-2xl bg-panel/60 ring-1 ring-line lg:col-span-7">
+          {evidence.length > 0 && (
+            <div className="border-b border-line p-3">
+              <div className="mb-2 flex items-center gap-2">
+                <p className="text-[11px] uppercase tracking-wider text-slate-500">Evidence the agent used</p>
+                <div className="ml-auto flex gap-1">
+                  {evidence.map((e, i) => (
+                    <button
+                      key={e.id}
+                      onClick={() => setEvidenceIdx(i)}
+                      className={`rounded-md px-2 py-0.5 text-[11px] ${i === shownEvidence ? "bg-white/10 text-white" : "text-slate-500 hover:text-slate-300"}`}
+                    >
+                      {e.tool?.replace(/^(get_|check_)/, "").replace(/_/g, " ")}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <EvidenceCard tool={evidence[shownEvidence].tool!} data={evidence[shownEvidence].data} />
+            </div>
+          )}
           <nav className="flex gap-1 border-b border-line p-2">
             {(
               [
@@ -308,7 +377,7 @@ export default function Home() {
             </button>
           </nav>
 
-          <div className="scroll-thin flex-1 overflow-y-auto p-4" style={{ maxHeight: 720 }}>
+          <div className="scroll-thin flex-1 overflow-y-auto p-4" style={{ maxHeight: evidence.length ? 460 : 720 }}>
             {tab === "log" &&
               (ws.log.length ? (
                 <ul>
@@ -323,7 +392,8 @@ export default function Home() {
             {tab === "approvals" && (
               <div className="space-y-3">
                 <p className="text-xs text-slate-400">
-                  Changes over policy limits wait here for the <b className="text-slate-200">{APPROVER}</b>. The decision is executed and spoken back to the founder by the agent.
+                  Changes over policy limits wait here for the <b className="text-slate-200">{APPROVER}</b>. The decision is executed and spoken back to the
+                  founder by the agent.
                 </p>
                 {pending.length === 0 && <p className="py-8 text-center text-sm text-slate-500">Nothing waiting for approval.</p>}
                 {pending.map((d) => (
@@ -335,7 +405,10 @@ export default function Home() {
                     <p className="mt-1 text-xs text-slate-400">Why approval: {d.approvalReason}</p>
                     {d.payload.reason ? <p className="mt-0.5 text-xs text-slate-400">Agent&apos;s evidence: {String(d.payload.reason)}</p> : null}
                     <div className="mt-3 flex gap-2">
-                      <button onClick={() => agent.decide(d, true)} className="rounded-lg bg-leaf px-3 py-1.5 text-sm font-semibold text-ink hover:brightness-110">
+                      <button
+                        onClick={() => agent.decide(d, true)}
+                        className="rounded-lg bg-leaf px-3 py-1.5 text-sm font-semibold text-ink hover:brightness-110"
+                      >
                         Approve
                       </button>
                       <button onClick={() => agent.decide(d, false)} className="rounded-lg bg-white/5 px-3 py-1.5 text-sm ring-1 ring-line hover:bg-white/10">
@@ -380,7 +453,8 @@ export default function Home() {
                   {ws.monitors.length === 0 && <p className="text-sm text-slate-500">No monitors yet.</p>}
                   {ws.monitors.map((m) => (
                     <div key={m.id} className="mb-2 rounded-xl bg-black/20 p-3 text-sm ring-1 ring-line">
-                      <span className="font-mono text-[11px] text-slate-400">{m.id}</span> · {m.metric.replace(/_/g, " ")} {m.condition} {m.threshold} → {m.notify}
+                      <span className="font-mono text-[11px] text-slate-400">{m.id}</span> · {m.metric.replace(/_/g, " ")} {m.condition} {m.threshold} →{" "}
+                      {m.notify}
                     </div>
                   ))}
                 </div>
@@ -413,7 +487,7 @@ export default function Home() {
             {tab === "impact" && (
               <div>
                 <div className="grid grid-cols-2 gap-3 md:grid-cols-3">
-                  <Stat label="Last response latency" value={stats.last ? `${stats.last} ms` : "—"} hint="end of speech → first audio" />
+                  <Stat label="Last response latency" value={stats.last ? `${stats.last} ms` : "—"} hint="approx. last detected speech → first audio" />
                   <Stat label="Median latency" value={stats.p50 ? `${stats.p50} ms` : "—"} hint={`${ws.latencies.length} turns`} />
                   <Stat label="Data pulls" value={stats.reads} hint="GA4 · GSC · PageSpeed" />
                   <Stat label="Actions executed" value={stats.executed} hint="after spoken read-back" />
@@ -425,7 +499,8 @@ export default function Home() {
                     Estimated analyst time saved this session: <b className="text-saffron">{stats.minutes} min</b>
                   </p>
                   <p className="mt-1 text-xs text-slate-500">
-                    Assumes 6 minutes to pull and read one report by hand, 4 minutes to write up and file one task, rule or change. Languages heard: {stats.langs.join(", ") || "—"}.
+                    Assumes 6 minutes to pull and read one report by hand, 4 minutes to write up and file one task, rule or change. Languages heard:{" "}
+                    {stats.langs.join(", ") || "—"}.
                   </p>
                 </div>
               </div>

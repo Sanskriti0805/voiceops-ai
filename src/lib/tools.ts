@@ -145,11 +145,20 @@ export const functionDeclarations: FunctionDeclaration[] = [
 
 const ok = (message: string, data?: unknown): ToolResult => ({ status: "ok", retryable: false, message, data });
 const err = (message: string, retryable = true): ToolResult => ({ status: "error", retryable, message });
-const normalise = (s: string) => s.toLowerCase().replace(/[^a-z0-9 ]/g, "").replace(/\s+/g, " ").trim();
+const normalise = (s: string) =>
+  s
+    .toLowerCase()
+    .replace(/[^\p{L}\p{M}\p{N} ]/gu, "")
+    .replace(/\s+/g, " ")
+    .trim();
 const asPeriod = (p: unknown): Period | undefined => (p === "last_7_days" || p === "last_28_days" ? p : undefined);
 
 function words(s: string) {
-  return new Set(normalise(s).split(" ").filter((w) => w.length > 3));
+  return new Set(
+    normalise(s)
+      .split(" ")
+      .filter((w) => [...w].length > 2),
+  );
 }
 function similar(a: string, b: string) {
   const A = words(a);
@@ -157,7 +166,7 @@ function similar(a: string, b: string) {
   if (!A.size || !B.size) return false;
   let hit = 0;
   A.forEach((w) => B.has(w) && hit++);
-  return hit / Math.min(A.size, B.size) >= 0.6;
+  return hit >= 2 && hit / Math.min(A.size, B.size) >= 0.6;
 }
 
 // Policy: which store changes the agent may execute on the founder's word alone,
@@ -242,7 +251,12 @@ function draftResult(d: Draft, extra = ""): ToolResult {
   };
 }
 
-export async function runTool(name: string, args: Record<string, unknown>): Promise<ToolResult> {
+export interface ToolContext {
+  // When the user last spoke or typed. A draft can only be confirmed by input that came after it.
+  lastUserInputAt: number;
+}
+
+export async function runTool(name: string, args: Record<string, unknown>, ctx: ToolContext = { lastUserInputAt: Infinity }): Promise<ToolResult> {
   switch (name) {
     case "get_traffic_overview":
       return ok("Traffic overview.", getTraffic(asPeriod(args.period)));
@@ -256,19 +270,22 @@ export async function runTool(name: string, args: Record<string, unknown>): Prom
     case "draft_task": {
       if (!args.title) return err("A task needs a title. Ask the user what the task is.");
       if (!TEAM.includes(String(args.owner))) return err(`Owner must be one of: ${TEAM.join(", ")}. Ask who should own it.`);
-      const dup =
-        workspace.state.tasks.find((t) => similar(t.title, String(args.title))) ??
-        workspace.state.drafts.find((d) => d.type === "create_task" && d.state === "awaiting_confirmation" && similar(String(d.payload.title), String(args.title)));
+      const dup = workspace.state.tasks.find((t) => similar(t.title, String(args.title)));
       if (dup) {
-        const id = "id" in dup ? dup.id : "";
         return {
           status: "duplicate",
           retryable: false,
-          message: `A similar task already exists (${id}: "${"title" in dup ? dup.title : (dup as Draft).payload.title}"). Ask the user whether to update that one or create a separate task.`,
+          message: `A similar task already exists (${dup.id}: "${dup.title}", owner ${dup.owner}). Ask the user whether this is the same task or a separate one.`,
         };
       }
+      // A redraft of an open draft is a correction: replace the old draft instead of calling it a duplicate.
+      const superseded = workspace.state.drafts.filter(
+        (d) => d.type === "create_task" && d.state === "awaiting_confirmation" && similar(String(d.payload.title), String(args.title)),
+      );
+      superseded.forEach((d) => workspace.setDraftState(d.id, "cancelled"));
       const summary = `Task for ${args.owner} (${args.priority} priority): ${args.title}${args.due ? `, due ${args.due}` : ""}`;
-      return draftResult(workspace.addDraft({ type: "create_task", payload: args, summary }));
+      const note = superseded.length ? `This replaces earlier draft ${superseded.map((d) => d.id).join(", ")}.` : "";
+      return draftResult(workspace.addDraft({ type: "create_task", payload: args, summary, needsApproval: false }), note);
     }
 
     case "draft_monitor": {
@@ -276,7 +293,7 @@ export async function runTool(name: string, args: Record<string, unknown>): Prom
       if (!Number.isFinite(Number(args.threshold))) return err("Threshold must be a number. Ask the user for it.");
       if (!NOTIFY.includes(String(args.notify))) return err(`Notify channel must be one of ${NOTIFY.join(", ")}.`);
       const summary = `Alert on ${args.notify} when ${String(args.metric).replace(/_/g, " ")} goes ${args.condition} ${args.threshold}`;
-      return draftResult(workspace.addDraft({ type: "create_monitor", payload: args, summary }));
+      return draftResult(workspace.addDraft({ type: "create_monitor", payload: args, summary, needsApproval: false }));
     }
 
     case "draft_business_action": {
@@ -287,15 +304,31 @@ export async function runTool(name: string, args: Record<string, unknown>): Prom
         return { status: "rejected", retryable: false, message: `${policy.reason} Tell the user this cannot be done and suggest a compliant alternative.` };
       }
       const summary = describeAction(args);
-      const d = workspace.addDraft({ type: "business_action", payload: args, summary, approvalReason: policy.reason });
-      return draftResult(d, policy.verdict === "approval" ? `After the user confirms, this will go to the ${APPROVER} for approval because: ${policy.reason}` : "");
+      const d = workspace.addDraft({
+        type: "business_action",
+        payload: args,
+        summary,
+        needsApproval: policy.verdict === "approval",
+        approvalReason: policy.reason,
+      });
+      return draftResult(
+        d,
+        policy.verdict === "approval" ? `After the user confirms, this will go to the ${APPROVER} for approval because: ${policy.reason}` : "",
+      );
     }
 
     case "confirm_action": {
       const d = workspace.getDraft(String(args.draft_id ?? ""));
       if (!d) return err(`No draft with id ${args.draft_id}.`, false);
       if (d.state !== "awaiting_confirmation") return err(`Draft ${d.id} is already ${d.state.replace(/_/g, " ")}.`, false);
-      if (d.type === "business_action" && policyFor(d.payload).verdict === "approval") {
+      if (ctx.lastUserInputAt <= d.createdAt) {
+        return {
+          status: "error",
+          retryable: false,
+          message: `Blocked: the user has not answered since draft ${d.id} was created. Read it back and wait for their yes before calling confirm_action.`,
+        };
+      }
+      if (d.needsApproval) {
         workspace.setDraftState(d.id, "awaiting_approval");
         return {
           status: "needs_approval",
@@ -311,6 +344,8 @@ export async function runTool(name: string, args: Record<string, unknown>): Prom
     case "cancel_action": {
       const d = workspace.getDraft(String(args.draft_id ?? ""));
       if (!d) return err(`No draft with id ${args.draft_id}.`, false);
+      if (d.state !== "awaiting_confirmation" && d.state !== "awaiting_approval")
+        return err(`Draft ${d.id} is already ${d.state.replace(/_/g, " ")}; it cannot be cancelled. Use undo_last_action to revert an executed action.`, false);
       workspace.setDraftState(d.id, "cancelled");
       return { status: "cancelled", retryable: false, message: `Draft ${d.id} discarded.` };
     }

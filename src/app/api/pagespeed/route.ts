@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { clientIp, rateLimit } from "@/lib/rateLimit";
 
 // Live PageSpeed Insights lookup for any public URL the founder names.
 // Works without a key at low volume; set PAGESPEED_API_KEY for higher quota.
@@ -9,6 +10,7 @@ export async function GET(req: NextRequest) {
   const url = req.nextUrl.searchParams.get("url");
   const strategy = req.nextUrl.searchParams.get("strategy") === "desktop" ? "desktop" : "mobile";
   if (!url || !/^https?:\/\//i.test(url)) return NextResponse.json({ error: "Give a full https URL." }, { status: 400 });
+  if (!rateLimit("pagespeed", clientIp(req), 20)) return NextResponse.json({ error: "Too many PageSpeed checks; try again later." }, { status: 429 });
 
   const api = new URL("https://www.googleapis.com/pagespeedonline/v5/runPagespeed");
   api.searchParams.set("url", url);
